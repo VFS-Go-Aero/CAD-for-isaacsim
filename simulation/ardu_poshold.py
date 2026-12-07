@@ -30,7 +30,7 @@ Supports three modes of operation:
        2 m short of that face, near north 1 m.
      - Pass: the vehicle moves forward, stops while the stick is still forward,
        never comes within 0.5 m of a board, and settles within `--avoid-margin`
-       ± 0.75 m of the nearest board.
+       ± 0.25 m of the nearest board.
 
 Usage:
   # GUIDED takeoff, 30 s hover, land:
@@ -93,6 +93,9 @@ OBSTACLE_BOARD_TOP_M = 1.8
 # 1 m between a board first seen near 3 m and the 2 m margin.
 LOITER_PITCH_FORWARD_PWM = 1460
 BODY_CLEARANCE_M = 0.5
+# Close-range depth error on the nose board was about 0.11 m. A 0.75 m
+# band treated a 1.28 m stop as a 2 m margin.
+LOITER_MARGIN_TOLERANCE_M = 0.25
 
 
 def throttle_pct_to_pwm(
@@ -177,7 +180,7 @@ def evaluate_loiter_avoidance(
     settled_speed_mps: float,
     min_board_distance_m: float,
     avoid_margin_m: float = 2.0,
-    tolerance_m: float = 0.75,
+    tolerance_m: float = LOITER_MARGIN_TOLERANCE_M,
     pos_received: bool = True,
 ) -> dict[str, float | bool | tuple[float, float]]:
     """Score a Loiter pitch-forward run against the scene boards.
@@ -842,7 +845,7 @@ def run_loiter_forward_obstacle_phase(
 
     print(
         '[AVOID-TEST] Loiter simple avoidance, AVOID_BEHAVE stop. '
-        f'Pitch PWM {LOITER_PITCH_FORWARD_PWM}. Pass is a stop within 0.75 m of '
+        f'Pitch PWM {LOITER_PITCH_FORWARD_PWM}. Pass is a stop within {LOITER_MARGIN_TOLERANCE_M:.2f} m of '
         f'AVOID_MARGIN={avoid_margin_m:.1f} m from the nearest board, and no contact.',
         flush=True,
     )

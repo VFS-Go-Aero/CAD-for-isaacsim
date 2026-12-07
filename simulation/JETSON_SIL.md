@@ -49,7 +49,8 @@ The avoidance check is Loiter with simple avoidance. `OA_TYPE` stays 0, so
 this is not an Auto mission and not BendyRuler. The parameter file already
 sets `AVOID_BEHAVE,1` (stop), `AVOID_MARGIN,2`, and `AVOID_ACCEL_MAX,3`.
 A pass moves forward under a held pitch stick, stops, stays clear of every
-board, and finishes within 0.75 m of that 2 m margin. The first face is on
+board, and finishes within 0.25 m of that 2 m margin. The 7 Dec run stopped
+at 1.28 m with the depth point at 1.17 m, which fails this band. The first face is on
 the nose at east 0 m, north 3 m, so the stop is near north 1 m. Pitch PWM
 1460 asks for about 1 m/s (`LOIT_SPEED` is 12.5 m/s at a full stick), which
 stops in about 0.17 m at 3 m/s². `--altitude` defaults to 1.2 m, the center
@@ -150,38 +151,30 @@ docker run --rm -it --gpus all --network host --ipc host \
    and `ros2 topic hz` crash when the other side is Isaac, so count messages
    with a short Humble subscriber instead.
 
-   A 60 s count on this host, taken while a second camera was still being
-   rendered, gave:
-
-   | Topic | Result |
-   |---|---|
-   | `/clock`, `/tf`, `/tf_static` | present |
-   | `/zed1/zed_node/point_cloud/cloud_registered` | 2.35 Hz |
-
-   The launch now starts one camera. That 2.35 Hz figure is not the
-   one-camera rate, and the one-camera count has not been repeated. The
-   wrapper is set to 15 Hz. 90% of that is 13.5 Hz. This MAVROS build does
-   not advertise `/mavros/state`. The link is the `Got HEARTBEAT, connected.
-   FCU: ArduPilot` line, and a heartbeat from system 1 on SITL TCP 5763.
-   That link also drops about every 10 s: SITL heartbeats follow sim time,
-   and MAVROS times them out on the wall clock.
+   Inside the container, a rolling 60-message window of
+   `/zed1/zed_node/point_cloud/cloud_registered` settled near 3.8 Hz while
+   the one-camera stack was up and not flying. The wrapper is set to 15 Hz.
+   90% of that is 13.5 Hz. `/clock`, `/tf`, and `/tf_static` are present.
+   This MAVROS build does not advertise `/mavros/state`. The link is the
+   `Got HEARTBEAT, connected. FCU: ArduPilot` line, and a heartbeat from
+   system 1 on SITL TCP 5763. That link also drops about every 10 s: SITL
+   heartbeats follow sim time, and MAVROS times them out on the wall clock.
 
    The detector publishes `/mavros/obstacle_distance_3d/send`. This MAVROS
    build's 3D plugin subscribes to `/obstacle_distance_3d/send`, and
    `sim.launch.py` remaps one onto the other. `PRX1_TYPE,2` selects
    ArduPilot's MAVLink proximity backend. Its timeout is the firmware
-   constant `PROXIMITY_MAV_TIMEOUT_MS` (500), not a parameter. With the
-   remap in place, a 4 s capture on TCP 5762 contained 135
-   `OBSTACLE_DISTANCE_3D` frames and `SYS_STATUS` showed the proximity
-   sensor present, enabled, and healthy. The check that stops
-   `obstacle_detection` and waits for that health bit to clear has not
-   been run again since the bit came on.
+   constant `PROXIMITY_MAV_TIMEOUT_MS` (500), not a parameter. With
+   detection publishing, `SYS_STATUS` showed proximity present, enabled,
+   and healthy. Pausing `obstacle_detection` cleared that health bit in
+   about 8 s of wall time, and resuming the node set it again. The sim
+   clock is slower than the wall clock, so the 500 ms firmware timeout
+   shows up later than 500 ms on the wall.
 
 The first camera open compiles the neural depth model and can take several
-minutes. That cache is inside the
-container, so the next `docker run` compiles it again. With an obstacle in
-the scene, `obstacle_detection` logs representatives on
-`/merged_cloud/obstacles`.
+minutes. Mount `~/go_aero/zed-resources` so that compile survives the next
+`docker run`. With an obstacle in the scene, `obstacle_detection` logs
+representatives on `/merged_cloud/obstacles`.
 
 Stop with Ctrl-C in the Isaac, clock-relay, SITL, and launch terminals, then
 exit the container.
