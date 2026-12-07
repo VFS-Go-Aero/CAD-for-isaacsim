@@ -42,6 +42,7 @@ CAD-for-isaacsim/
 │   ├── zed_setup.py           shared ZED mounts, stream graph, obstacles
 │   ├── zed_stream_check.py    open one ZED SDK stream and print a grab
 │   ├── ZED_TUTORIAL.md        ZED install, versions, and stream check
+│   ├── JETSON_SIL.md          Jetson SIL container and sim launch
 │   ├── params/go_aero_ardupilot.param
 │   ├── joystick_control.py    (Phase 2) Xbox controller → MANUAL_CONTROL to PX4
 │   └── fly_demo.py            MAVSDK script: takeoff, fly square, land

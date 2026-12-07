@@ -374,7 +374,7 @@ The nose camera streams on IPC port 30000. `ardupilot_bridge.py --zed` uses the 
 - **Visualizer** — `px4_visualizer.py` mirrors PX4 SIH or ArduCopter SITL. Rigid bodies are disabled in that process so PhysX does not move the model.
 - **Placeholder dynamics** — The PhysX bridges use a 5 kg chassis and a linear thrust map (command 0.5 equals weight). That is not the real Go Aero mass, inertia, or propeller curve.
 - **LiDAR** — `add_lidar_tutorial.py`, and `--lidar` on either bridge, read an RTX LiDAR on the chassis mount.
-- **ZED** — `--zed` streams two ZED X cameras over IPC. Depth accuracy, the unmodified detection scripts, and a closed-loop hover on that stream are still open. See `simulation/ZED_TUTORIAL.md`.
+- **ZED** — `--zed` streams one ZED X over IPC. Depth accuracy, the unmodified detection scripts, and a closed-loop hover on that stream are still open. See `simulation/ZED_TUTORIAL.md`.
 
 ## Next Steps for Accurate Simulation
 

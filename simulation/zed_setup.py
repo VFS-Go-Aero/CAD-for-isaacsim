@@ -5,16 +5,21 @@
 images over IPC. A ZED SDK process on this machine opens that stream with
 ``InitParameters.set_from_stream``.
 
-One ZED X sits on the nose. Its left and right eyes are the stereo pair
-inside that body. The asset looks along local +X. The camera prims look
-along -Z of the camera, which is that +X, and camera +Y is image up. On
-this vehicle, mesh -Z is the nose. RotateY(90) sends asset +X along the
-nose. That alone leaves camera +Y pointing mesh +X (world east) and the
-12 cm baseline vertical. RotateZ(90) after that roll levels the body:
-image up is world up, the baseline is horizontal, and there is no pitch.
-Translate is authored first so the rotations do not move the mount. The
-pose is the uncalibrated placeholder from the ROS wrapper (0.1524 m
-forward, 0.127 m down), mapped into the mesh frame as (0, -0.127, -0.1524).
+One ZED X sits on the nose. Its left and right eyes are the stereo pair.
+The asset looks along local +X. The camera prims look along -Z of the
+camera, which is that +X, and camera +Y is image up. On this vehicle,
+mesh -Z is the nose. RotateY(90) sends asset +X along the nose. That
+alone leaves camera +Y pointing mesh +X (world east) and the 12 cm
+baseline vertical. RotateZ(90) after that roll levels the body: image up
+is world up, the baseline is horizontal, and there is no pitch. Translate
+is authored first so the rotations do not move the mount. The mount uses
+the uncalibrated placeholder from the vehicle launch (0.1524 m forward,
+0.127 m down), mapped into the mesh frame as (0, -0.127, -0.1524).
+
+The streamed body is not left nested under that mount. The ZED X asset is
+its own rigid body, and with Fabric on (the viewport) a nested camera keeps
+the spawn pose while the chassis moves. ``mount_zed_bodies`` places the
+body in the world and holds it on the chassis with a fixed joint.
 """
 from __future__ import annotations
 
@@ -30,19 +35,22 @@ ZED_MOUNT_ROT_Y_DEG = 90.0
 ZED_MOUNT_ROT_Z_DEG = 90.0
 ZED_STREAM_PORT = 30000
 ZED1_STREAM_PORT = ZED_STREAM_PORT
-# Older scenes authored a second mount on top of this one. Drop it.
-_RETIRED_MOUNT_PATH = '/World/Vehicle/chassis/zed2_mount'
+ZED1_BODY_PATH = '/World/zed1'
+CHASSIS_PATH = '/World/Vehicle/chassis'
+# The asset root weighs 0.239 kg. The jointed body uses a nominal mass so
+# it does not change the 5 kg hover the thrust model was tuned for.
+ZED_BODY_MASS_KG = 0.05
 ZED_CAMERA_MODEL = 'ZED_X'
 ZED_RESOLUTION = 'SVGA'
 ZED_FPS = 15
-# World +Y is the nose after the vehicle's RotateX(90). Boards are offset in
-# X so a nearer board does not hide the one behind it. From the left camera
-# (x≈-0.06), the 5 m board's shadow reaches about x=1.3 on the y=10 plane,
-# so the 10 m board starts to the right of that.
+# World +Y is the nose after the vehicle's RotateX(90). The first face is on
+# that centerline. The later faces sit to the right of the nearer board's
+# shadow, from the left camera at x≈-0.06: the y=3 board's right edge lands
+# near x=1.0 on y=5, and the y=5 board's right edge lands near x=5.3 on y=10.
 OBSTACLE_POSES_M = (
-    (-1.5, 3.0, 0.6),
-    (0.0, 5.0, 0.6),
-    (2.4, 10.0, 0.6),
+    (0.0, 3.0, 0.6),
+    (2.0, 5.0, 0.6),
+    (6.2, 10.0, 0.6),
 )
 
 
@@ -91,14 +99,10 @@ def append_kit_args(args, ext_folder: str) -> None:
     print(f'[ZED] Kit will search {ext_folder}', flush=True)
 
 
-def ensure_zed_mounts(stage) -> None:
-    """Author the nose mount. The parent is the chassis, never a propeller."""
+def _author_mount(stage, path: str, position: tuple[float, float, float]) -> None:
     from pxr import Gf, UsdGeom
 
-    retired = stage.GetPrimAtPath(_RETIRED_MOUNT_PATH)
-    if retired.IsValid():
-        stage.RemovePrim(retired.GetPath())
-    xform = UsdGeom.Xform.Define(stage, ZED_MOUNT_PATH)
+    xform = UsdGeom.Xform.Define(stage, path)
     prim = xform.GetPrim()
     xform.ClearXformOpOrder()
     for prop_name in (
@@ -111,26 +115,101 @@ def ensure_zed_mounts(stage) -> None:
             prim.RemoveProperty(prop_name)
     # First op is the outer one: translation stays in the mesh frame,
     # then the roll, then the yaw that aims asset +X down the nose.
-    xform.AddTranslateOp().Set(Gf.Vec3d(*ZED_MOUNT_POS_MESH))
+    xform.AddTranslateOp().Set(Gf.Vec3d(*position))
     xform.AddRotateZOp().Set(float(ZED_MOUNT_ROT_Z_DEG))
     xform.AddRotateYOp().Set(float(ZED_MOUNT_ROT_Y_DEG))
 
 
-def _reference_zed(stage, mount_path: str, usd_path: str) -> str:
-    """Reference the asset under the mount so the asset's own xform ops stay intact."""
-    prim_path = f'{mount_path}/ZED_X'
-    prim = stage.DefinePrim(prim_path, 'Xform')
+def ensure_zed_mounts(stage) -> None:
+    """Author the nose mount. The parent is the chassis, never a propeller."""
+    _author_mount(stage, ZED_MOUNT_PATH, ZED_MOUNT_POS_MESH)
+
+
+def _reference_zed(stage, body_path: str, usd_path: str) -> str:
+    """Reference the asset at ``body_path``. The asset root xform is identity."""
+    prim = stage.DefinePrim(body_path, 'Xform')
     prim.GetReferences().ClearReferences()
     prim.GetReferences().AddReference(usd_path)
-    return prim_path
+    return body_path
+
+
+def mount_zed_bodies(stage, ext_folder: str) -> list[dict]:
+    """Fix each ZED rigid body to the chassis at the nose-mount pose.
+
+    Call this before the timeline plays, so the bodies are in the physics
+    scene from the first step. The mount xforms stay on the chassis as the
+    record of that pose. The streamed prim is ``/World/zed1``.
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    ensure_zed_mounts(stage)
+    usd_path = zed_usd_path(ext_folder)
+    chassis = stage.GetPrimAtPath(CHASSIS_PATH)
+    if not chassis.IsValid():
+        raise RuntimeError(f'{CHASSIS_PATH} is missing; the ZED joint has nothing to hold')
+    parent_world = UsdGeom.Xformable(chassis).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+    mounted = []
+    cameras = (
+        ('zed1', ZED_MOUNT_PATH, ZED1_BODY_PATH, ZED1_STREAM_PORT),
+    )
+    for name, mount_path, body_path, port in cameras:
+        joint_path = f'{body_path}/fixed_joint'
+        if stage.GetPrimAtPath(joint_path).IsValid():
+            mounted.append({'name': name, 'mount': mount_path, 'prim': body_path, 'port': int(port)})
+            continue
+        _reference_zed(stage, body_path, usd_path)
+        local = UsdGeom.Xformable(stage.GetPrimAtPath(mount_path)).GetLocalTransformation()
+        world = local * parent_world
+        body = stage.GetPrimAtPath(body_path)
+        xf = UsdGeom.Xformable(body)
+        xf.ClearXformOpOrder()
+        for prop_name in (
+            'xformOp:translate',
+            'xformOp:rotateZYX',
+            'xformOp:orient',
+            'xformOp:scale',
+            'xformOp:transform',
+        ):
+            if body.HasAttribute(prop_name):
+                body.RemoveProperty(prop_name)
+        xf.AddTranslateOp().Set(world.ExtractTranslation())
+        xf.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(world.ExtractRotationQuat())
+
+        rigid = UsdPhysics.RigidBodyAPI.Apply(body)
+        rigid.CreateRigidBodyEnabledAttr(True)
+        rigid.CreateKinematicEnabledAttr(False)
+        mass = UsdPhysics.MassAPI.Apply(body)
+        mass.CreateMassAttr(float(ZED_BODY_MASS_KG))
+        for prim in Usd.PrimRange(body):
+            if prim.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI(prim).CreateCollisionEnabledAttr(False)
+
+        trans = local.ExtractTranslation()
+        quat = local.ExtractRotationQuat()
+        imag = quat.GetImaginary()
+        joint = UsdPhysics.FixedJoint.Define(stage, joint_path)
+        joint.CreateBody0Rel().SetTargets([CHASSIS_PATH])
+        joint.CreateBody1Rel().SetTargets([body_path])
+        joint.CreateLocalPos0Attr().Set(Gf.Vec3f(float(trans[0]), float(trans[1]), float(trans[2])))
+        joint.CreateLocalRot0Attr().Set(Gf.Quatf(float(quat.GetReal()), float(imag[0]), float(imag[1]), float(imag[2])))
+        joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+        joint.CreateExcludeFromArticulationAttr(True)
+        print(
+            f'[ZED] {name} fixed to chassis at local '
+            f'({trans[0]:+.3f},{trans[1]:+.3f},{trans[2]:+.3f})',
+            flush=True,
+        )
+        mounted.append({'name': name, 'mount': mount_path, 'prim': body_path, 'port': int(port)})
+    return mounted
 
 
 def attach_zed_streams(stage, ext_folder: str) -> list[dict]:
-    """Reference one ZED X on the nose and stream it on playback ticks.
+    """Reference the ZED X on the nose and stream it on playback ticks.
 
-    The stream port is 30000. Left and right images are the two eyes of that
-    camera. Frames start after ``timeline.play()``. The first RTX compile
-    can take several minutes.
+    The stream port is 30000. Left and right images are the two eyes of
+    that camera. Frames start after ``timeline.play()``. The first RTX
+    compile can take several minutes.
     """
     import omni.graph.core as og
     import omni.kit.app
@@ -154,18 +233,16 @@ def attach_zed_streams(stage, ext_folder: str) -> list[dict]:
                 'stereolabs/zed-isaac-sim and pass that exts folder with --zed-ext.'
             )
 
-    usd_path = zed_usd_path(ext_folder)
-    ensure_zed_mounts(stage)
-    cameras = (
-        ('zed1', ZED_MOUNT_PATH, ZED_STREAM_PORT),
-    )
+    mounted = mount_zed_bodies(stage, ext_folder)
     keys = og.Controller.Keys
     create_nodes = [('OnTick', 'omni.graph.action.OnPlaybackTick')]
     connect = []
     set_values = []
     attached = []
-    for name, mount_path, port in cameras:
-        prim_path = _reference_zed(stage, mount_path, usd_path)
+    for camera in mounted:
+        name = camera['name']
+        prim_path = camera['prim']
+        port = camera['port']
         node = f'ZED_{name}'
         create_nodes.append((node, 'sl.sensor.camera.ZED_Camera'))
         connect.append(('OnTick.outputs:tick', f'{node}.inputs:execIn'))
@@ -177,12 +254,7 @@ def attach_zed_streams(stage, ext_folder: str) -> list[dict]:
             (f'{node}.inputs:fps', int(ZED_FPS)),
             (f'{node}.inputs:streamDepth', False),
         ])
-        attached.append({
-            'name': name,
-            'mount': mount_path,
-            'prim': prim_path,
-            'port': int(port),
-        })
+        attached.append(camera)
 
     og.Controller.edit(
         {'graph_path': '/World/ZedStreamGraph', 'evaluator_name': 'execution'},
@@ -201,7 +273,8 @@ def attach_zed_streams(stage, ext_folder: str) -> list[dict]:
             f"[ZED] {camera['name']} at {camera['prim']} streaming IPC port {camera['port']}",
             flush=True,
         )
-    _print_left_camera_basis(stage, ZED1_MOUNT_PATH)
+    for camera in attached:
+        _print_left_camera_basis(stage, camera['prim'])
     return attached
 
 

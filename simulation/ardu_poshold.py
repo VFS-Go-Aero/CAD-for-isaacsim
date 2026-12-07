@@ -13,7 +13,7 @@ Supports three modes of operation:
   2. `poshold`:
      - Same takeoff, then RC3 throttle override and `POSHOLD` for `--hold` seconds.
 
-  3. `guided-forward` (or when `--target-north N` is passed):
+  3. `guided-forward` (or when `--target-north N` is passed with another mode):
      - Takes off in `GUIDED` to `--altitude` (default 5.0 m).
      - Commands a forward position setpoint `(north=target_north, east=0, down=-altitude)`
        past the obstacle at `--obstacle-north` (default 5.0 m).
@@ -21,12 +21,26 @@ Supports three modes of operation:
        telemetry, verifying that ArduPilot's Simple Avoidance stops the vehicle at
        `AVOID_MARGIN` (default 2.0 m) in front of the obstacle before landing.
 
+  4. `loiter-forward`:
+     - Takes off in `GUIDED`, then switches to `LOITER` and holds the pitch stick
+       forward. This is the Issue #4 avoidance check: Loiter with simple
+       avoidance (`AVOID_BEHAVE` stop), not an Auto mission with BendyRuler.
+     - The scene boards are the three faces from `zed_setup.OBSTACLE_POSES_M`.
+       The first face is on the nose at north 3 m, so a correct stop is about
+       2 m short of that face, near north 1 m.
+     - Pass: the vehicle moves forward, stops while the stick is still forward,
+       never comes within 0.5 m of a board, and settles within `--avoid-margin`
+       ± 0.75 m of the nearest board.
+
 Usage:
   # GUIDED takeoff, 30 s hover, land:
   python3 ~/go_aero/ardu_poshold.py --altitude 5 --hold 30
 
   # Obstacle avoidance forward stop test (target 8m north toward 5m obstacle):
   python3 ~/go_aero/ardu_poshold.py --mode guided-forward --target-north 8 --altitude 2.5 --hold 20
+
+  # Issue #4 check. Altitude defaults to the board face (1.2 m):
+  python3 simulation/ardu_poshold.py --mode loiter-forward --hold 90
 """
 from __future__ import annotations
 
@@ -35,6 +49,8 @@ import math
 import sys
 import time
 from typing import Any
+
+from zed_setup import OBSTACLE_POSES_M
 
 # Standard ArduCopter custom_mode mapping
 ARDUCOPTER_MODES: dict[str, int] = {
@@ -63,6 +79,20 @@ ARDUCOPTER_MODES: dict[str, int] = {
 # Bit 9 (FORCE_SET = 0x0200) MUST be 0; ignore vel (0x0038), accel (0x01C0),
 # and yaw_rate (0x0800), while using position (X, Y, Z) + yaw -> 0x09F8 = 2552.
 POSITION_TARGET_TYPEMASK_POS_ONLY = 0b0000_1001_1111_1000
+
+# Faces authored by zed_setup.OBSTACLE_POSES_M: 1.2 m wide, constant North.
+# (east_m, north_m) is the center of each face. The first face is on the nose.
+OBSTACLE_BOARDS_NE_M = tuple((float(east), float(north)) for east, north, _alt in OBSTACLE_POSES_M)
+OBSTACLE_BOARD_HALF_WIDTH_M = 0.6
+# Mesh Z is 0..1.2 on top of a 0.6 m translate, so the face center is 1.2 m.
+OBSTACLE_BOARD_ALT_M = 1.2
+OBSTACLE_BOARD_TOP_M = 1.8
+# RC2 below trim pitches the nose down when RC2_REVERSED is 0.
+# LOIT_SPEED is 12.5 m/s at a full 500 µs deflection. 40 µs is 1.0 m/s.
+# At AVOID_ACCEL_MAX 3 m/s² that speed stops in about 0.17 m, inside the
+# 1 m between a board first seen near 3 m and the 2 m margin.
+LOITER_PITCH_FORWARD_PWM = 1460
+BODY_CLEARANCE_M = 0.5
 
 
 def throttle_pct_to_pwm(
@@ -107,6 +137,80 @@ def evaluate_obstacle_stopping_margin(
     }
 
 
+def horizontal_distance_to_board(
+    east_m: float,
+    north_m: float,
+    board_east_m: float,
+    board_north_m: float,
+    half_width_m: float = OBSTACLE_BOARD_HALF_WIDTH_M,
+) -> float:
+    """Horizontal distance from a vehicle position to one board face.
+
+    Each face is a north-constant segment, ``half_width_m`` either side of
+    its east center.
+    """
+    near_east = min(max(float(east_m), float(board_east_m) - half_width_m), float(board_east_m) + half_width_m)
+    return math.hypot(float(east_m) - near_east, float(north_m) - float(board_north_m))
+
+
+def nearest_board_distance(
+    east_m: float,
+    north_m: float,
+    boards: tuple[tuple[float, float], ...] = OBSTACLE_BOARDS_NE_M,
+) -> tuple[float, tuple[float, float]]:
+    """Return the distance to the closest board and that board's center."""
+    best_dist = float('inf')
+    best_board = boards[0]
+    for board_east, board_north in boards:
+        dist = horizontal_distance_to_board(east_m, north_m, board_east, board_north)
+        if dist < best_dist:
+            best_dist = dist
+            best_board = (board_east, board_north)
+    return best_dist, best_board
+
+
+def evaluate_loiter_avoidance(
+    start_north_m: float,
+    max_north_m: float,
+    settled_east_m: float,
+    settled_north_m: float,
+    settled_speed_mps: float,
+    min_board_distance_m: float,
+    avoid_margin_m: float = 2.0,
+    tolerance_m: float = 0.75,
+    pos_received: bool = True,
+) -> dict[str, float | bool | tuple[float, float]]:
+    """Score a Loiter pitch-forward run against the scene boards.
+
+    A pass moves forward, stops while the stick is still held, stays more
+    than ``BODY_CLEARANCE_M`` from every board, and finishes within
+    ``tolerance_m`` of ``avoid_margin_m`` from the nearest face.
+    """
+    settled_dist, nearest = nearest_board_distance(settled_east_m, settled_north_m)
+    moved_forward = bool((float(max_north_m) - float(start_north_m)) >= 0.5)
+    no_contact = bool(float(min_board_distance_m) > BODY_CLEARANCE_M)
+    stopped = bool(abs(float(settled_speed_mps)) < 0.3)
+    near_margin = bool(abs(settled_dist - float(avoid_margin_m)) <= float(tolerance_m))
+    return {
+        'start_north_m': float(start_north_m),
+        'max_north_m': float(max_north_m),
+        'settled_east_m': float(settled_east_m),
+        'settled_north_m': float(settled_north_m),
+        'settled_speed_mps': float(settled_speed_mps),
+        'min_board_distance_m': float(min_board_distance_m),
+        'settled_board_distance_m': float(settled_dist),
+        'nearest_board_east_m': float(nearest[0]),
+        'nearest_board_north_m': float(nearest[1]),
+        'avoid_margin_m': float(avoid_margin_m),
+        'pos_received': bool(pos_received),
+        'moved_forward': moved_forward,
+        'no_contact': no_contact,
+        'stopped': stopped,
+        'near_margin': near_margin,
+        'passed': bool(pos_received and moved_forward and no_contact and stopped and near_margin),
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for `ardu_poshold.py`."""
     parser = argparse.ArgumentParser(
@@ -115,8 +219,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--altitude',
         type=float,
-        default=5.0,
-        help='Target takeoff altitude in meters (default: 5.0)',
+        default=None,
+        help='Target takeoff altitude in meters (default: 5.0, or 1.2 for loiter-forward)',
     )
     parser.add_argument(
         '--throttle-pct',
@@ -138,9 +242,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--mode',
-        choices=('guided', 'poshold', 'guided-forward'),
+        choices=('guided', 'poshold', 'guided-forward', 'loiter-forward'),
         default='guided',
-        help='Flight test: guided hover (default), poshold, or guided-forward',
+        help='Flight test: guided hover (default), poshold, guided-forward, or loiter-forward',
     )
     parser.add_argument(
         '--target-north',
@@ -163,13 +267,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def wait_for_vehicle_heartbeat(mav: Any, mavutil_mod: Any, timeout: float = 30.0):
-    """Return the first heartbeat that is not a ground station.
+def _is_autopilot_heartbeat(msg: Any, system: int, component: int) -> bool:
+    """True for a heartbeat from the addressed autopilot."""
+    return msg.get_srcSystem() == system and msg.get_srcComponent() == component
 
-    sim_vehicle.py forwards MAVProxy heartbeats (MAV_TYPE_GCS, system 255)
-    on the same UDP port as ArduCopter. pymavlink's wait_heartbeat() latches
-    onto whichever arrives first.
+
+def wait_for_vehicle_heartbeat(mav: Any, mavutil_mod: Any, timeout: float = 30.0):
+    """Return the ArduCopter heartbeat.
+
+    UDP 14540 also carries MAVProxy (system 255) and MAVROS (system 1,
+    component 191). Arm and takeoff have to be addressed to the autopilot,
+    which is component 1.
     """
+    autopilot = mavutil_mod.mavlink.MAV_COMP_ID_AUTOPILOT1
     deadline = time.time() + timeout
     while time.time() < deadline:
         remaining = max(0.0, deadline - time.time())
@@ -178,8 +288,10 @@ def wait_for_vehicle_heartbeat(mav: Any, mavutil_mod: Any, timeout: float = 30.0
             continue
         if hb.type == mavutil_mod.mavlink.MAV_TYPE_GCS:
             continue
+        if hb.get_srcComponent() != autopilot:
+            continue
         mav.target_system = hb.get_srcSystem()
-        mav.target_component = hb.get_srcComponent()
+        mav.target_component = autopilot
         return hb
     return None
 
@@ -254,7 +366,7 @@ def set_copter_mode(mav: Any, mavutil_mod: Any, mode_name: str, timeout: float =
             mode_id,
         )
         hb = mav.recv_match(type='HEARTBEAT', blocking=True, timeout=0.5)
-        if hb is not None and hb.get_srcSystem() == mav.target_system:
+        if hb is not None and _is_autopilot_heartbeat(hb, mav.target_system, mav.target_component):
             if hb.custom_mode == mode_id:
                 print(f'[INFO] Mode confirmed: {mode_name}', flush=True)
                 return True
@@ -303,9 +415,11 @@ def wait_for_ekf_gps(mav: Any, mavutil_mod: Any, timeout: float = 120.0) -> None
         elif mtype == 'GPS_RAW_INT':
             if msg.fix_type >= 3:
                 gps_ok = True
-        elif mtype == 'HOME_POSITION':
-            ekf_ok = True
         elif mtype == 'EKF_STATUS_REPORT':
+            # A home position exists before position_ok() is true, and GUIDED
+            # then refuses to arm with "Need Position Estimate". Absolute
+            # horizontal position without constant-position mode is the same
+            # gate as "EKF3 IMU0 is using GPS".
             # EKF_POS_HORIZ_ABS = 0x10 (16), EKF_CONST_POS_MODE = 0x80 (128)
             if (msg.flags & 0x10) != 0 and (msg.flags & 0x80) == 0:
                 ekf_ok = True
@@ -348,7 +462,11 @@ def arm_and_takeoff(mav: Any, mavutil_mod: Any, target_alt_m: float, timeout: fl
                 continue
             if msg.get_type() == 'STATUSTEXT':
                 print(f'[AUTOPILOT] {msg.text}', flush=True)
-            elif msg.get_type() == 'HEARTBEAT' and msg.get_srcSystem() == mav.target_system:
+                if 'Arming motors' in getattr(msg, 'text', ''):
+                    arm_deadline = max(arm_deadline, time.time() + 8.0)
+            elif msg.get_type() == 'HEARTBEAT' and _is_autopilot_heartbeat(
+                msg, mav.target_system, mav.target_component
+            ):
                 if (msg.base_mode & mavutil_mod.mavlink.MAV_MODE_FLAG_SAFETY_ARMED) != 0:
                     armed = True
                     break
@@ -392,6 +510,11 @@ def arm_and_takeoff(mav: Any, mavutil_mod: Any, target_alt_m: float, timeout: fl
                 break
         if takeoff_accepted:
             break
+
+    if not takeoff_accepted:
+        raise RuntimeError(
+            f'MAV_CMD_NAV_TAKEOFF to {target_alt_m:.1f} m was not accepted'
+        )
 
     climb_deadline = time.time() + timeout
     last_log = 0.0
@@ -697,6 +820,161 @@ def run_guided_forward_obstacle_phase(
     return result
 
 
+def run_loiter_forward_obstacle_phase(
+    mav: Any,
+    mavutil_mod: Any,
+    altitude_m: float,
+    avoid_margin_m: float,
+    hold_s: float,
+) -> dict[str, float | bool | tuple[float, float]]:
+    """Pitch forward in Loiter and score simple avoidance against the scene boards.
+
+    Takeoff has already happened in GUIDED. Sticks stay centered until Loiter
+    is confirmed, then RC2 holds a modest nose-down pitch for ``hold_s``
+    seconds of wall time. The stick is centered again before return.
+    """
+    if float(altitude_m) > OBSTACLE_BOARD_TOP_M - 0.2:
+        print(
+            f'[WARN] Altitude {altitude_m:.1f} m is above the board faces '
+            f'(top {OBSTACLE_BOARD_TOP_M:.1f} m). The nose will clear them.',
+            flush=True,
+        )
+
+    print(
+        '[AVOID-TEST] Loiter simple avoidance, AVOID_BEHAVE stop. '
+        f'Pitch PWM {LOITER_PITCH_FORWARD_PWM}. Pass is a stop within 0.75 m of '
+        f'AVOID_MARGIN={avoid_margin_m:.1f} m from the nearest board, and no contact.',
+        flush=True,
+    )
+
+    send_rc_override(mav, 1500, 1500, 1500, 1500)
+    set_copter_mode(mav, mavutil_mod, 'LOITER')
+
+    start_north = 0.0
+    pos_received = False
+    init_deadline = time.time() + 2.0
+    while time.time() < init_deadline:
+        send_rc_override(mav, 1500, 1500, 1500, 1500)
+        send_gcs_heartbeat(mav, mavutil_mod)
+        msg = mav.recv_match(type='LOCAL_POSITION_NED', blocking=True, timeout=0.2)
+        if msg is not None:
+            start_north = float(msg.x)
+            pos_received = True
+            break
+
+    print(
+        f'[AVOID-TEST] Loiter at N={start_north:+.2f} m, altitude target {altitude_m:.1f} m. '
+        'Holding pitch forward.',
+        flush=True,
+    )
+
+    start_t = time.time()
+    last_log = 0.0
+    stable_since: float | None = None
+    current_north = start_north
+    current_east = 0.0
+    current_alt = altitude_m
+    current_speed = 0.0
+    max_north = start_north
+    min_board_distance = float('inf')
+    min_obs_3d_m: float | None = None
+
+    while time.time() - start_t < hold_s:
+        send_rc_override(mav, 1500, LOITER_PITCH_FORWARD_PWM, 1500, 1500)
+        send_gcs_heartbeat(mav, mavutil_mod)
+
+        msg = mav.recv_match(
+            type=['LOCAL_POSITION_NED', 'OBSTACLE_DISTANCE_3D', 'OBSTACLE_DISTANCE', 'STATUSTEXT'],
+            blocking=True,
+            timeout=0.1,
+        )
+        if msg is not None:
+            mtype = msg.get_type()
+            if mtype == 'LOCAL_POSITION_NED':
+                pos_received = True
+                current_north = float(msg.x)
+                current_east = float(msg.y)
+                current_alt = -float(msg.z)
+                current_speed = math.hypot(float(msg.vx), float(msg.vy))
+                max_north = max(max_north, current_north)
+                board_dist, _board = nearest_board_distance(current_east, current_north)
+                min_board_distance = min(min_board_distance, board_dist)
+            elif mtype == 'OBSTACLE_DISTANCE_3D':
+                d3 = math.sqrt(float(msg.x) ** 2 + float(msg.y) ** 2 + float(msg.z) ** 2)
+                if min_obs_3d_m is None or d3 < min_obs_3d_m:
+                    min_obs_3d_m = d3
+            elif mtype == 'OBSTACLE_DISTANCE':
+                valid = [d / 100.0 for d in msg.distances if 10 < d < 65535]
+                if valid:
+                    dmin = min(valid)
+                    if min_obs_3d_m is None or dmin < min_obs_3d_m:
+                        min_obs_3d_m = dmin
+            elif mtype == 'STATUSTEXT':
+                print(f'[AUTOPILOT] {msg.text}', flush=True)
+
+        elapsed = time.time() - start_t
+        if elapsed - last_log >= 1.0:
+            last_log = elapsed
+            board_dist, board = nearest_board_distance(current_east, current_north)
+            obs_str = f'{min_obs_3d_m:.2f}m' if min_obs_3d_m is not None else 'n/a'
+            print(
+                f'[AVOID-TEST] t={elapsed:4.1f}s  N={current_north:+.2f}m '
+                f'E={current_east:+.2f}m Alt={current_alt:+.2f}m  '
+                f'speed={current_speed:.2f}m/s  nearest_board={board_dist:.2f}m '
+                f'at E={board[0]:+.1f} N={board[1]:.1f}  '
+                f'OBSTACLE_DISTANCE_3D_min={obs_str}',
+                flush=True,
+            )
+
+        snapshot = evaluate_loiter_avoidance(
+            start_north_m=start_north,
+            max_north_m=max_north,
+            settled_east_m=current_east,
+            settled_north_m=current_north,
+            settled_speed_mps=current_speed,
+            min_board_distance_m=min_board_distance if math.isfinite(min_board_distance) else 0.0,
+            avoid_margin_m=avoid_margin_m,
+            pos_received=pos_received,
+        )
+        if snapshot['passed']:
+            if stable_since is None:
+                stable_since = time.time()
+            elif time.time() - stable_since >= 3.0:
+                print('[AVOID-TEST] Stop held for 3 s. Ending the pitch-forward run.', flush=True)
+                break
+        else:
+            stable_since = None
+
+    send_rc_override(mav, 1500, 1500, 1500, 1500)
+
+    if not pos_received:
+        print('[ERROR] No LOCAL_POSITION_NED telemetry received during the Loiter run.', flush=True)
+    if not math.isfinite(min_board_distance):
+        min_board_distance = 0.0
+
+    result = evaluate_loiter_avoidance(
+        start_north_m=start_north,
+        max_north_m=max_north,
+        settled_east_m=current_east,
+        settled_north_m=current_north,
+        settled_speed_mps=current_speed,
+        min_board_distance_m=min_board_distance,
+        avoid_margin_m=avoid_margin_m,
+        pos_received=pos_received,
+    )
+    status = 'PASS' if result['passed'] else 'FAIL'
+    print(
+        f'[{status}] Loiter avoidance: start_north={start_north:.2f}m, '
+        f'settled N={current_north:.2f}m E={current_east:.2f}m, '
+        f'max_north={max_north:.2f}m, speed={current_speed:.2f}m/s, '
+        f'nearest_board={float(result["settled_board_distance_m"]):.2f}m '
+        f'(margin {avoid_margin_m:.2f}m), '
+        f'closest_approach={min_board_distance:.2f}m',
+        flush=True,
+    )
+    return result
+
+
 def land_and_disarm(mav: Any, mavutil_mod: Any, timeout: float = 240.0) -> None:
     """Switch to LAND mode, clear RC overrides, wait for touchdown/disarm, and disarm cleanly."""
     set_copter_mode(mav, mavutil_mod, 'LAND')
@@ -720,7 +998,9 @@ def land_and_disarm(mav: Any, mavutil_mod: Any, timeout: float = 240.0) -> None:
             continue
 
         mtype = msg.get_type()
-        if mtype == 'HEARTBEAT' and msg.get_srcSystem() == mav.target_system:
+        if mtype == 'HEARTBEAT' and _is_autopilot_heartbeat(
+            msg, mav.target_system, mav.target_component
+        ):
             if (msg.base_mode & mavutil_mod.mavlink.MAV_MODE_FLAG_SAFETY_ARMED) == 0:
                 print('[INFO] Landed and auto-disarmed.', flush=True)
                 return
@@ -749,7 +1029,14 @@ def main() -> None:
 
     from pymavlink import mavutil
 
-    effective_mode = 'guided-forward' if args.target_north is not None else args.mode
+    if args.mode == 'loiter-forward':
+        effective_mode = 'loiter-forward'
+    elif args.target_north is not None or args.mode == 'guided-forward':
+        effective_mode = 'guided-forward'
+    else:
+        effective_mode = args.mode
+    if args.altitude is None:
+        args.altitude = OBSTACLE_BOARD_ALT_M if effective_mode == 'loiter-forward' else 5.0
     target_north = args.target_north if args.target_north is not None else 8.0
 
     print(f'[INFO] Connecting to ArduPilot on udpin:0.0.0.0:{args.port}...', flush=True)
@@ -773,14 +1060,22 @@ def main() -> None:
         1,
     )
 
-    result: dict[str, float | bool] | None = None
+    result: dict[str, float | bool | tuple[float, float]] | None = None
     flight_error: Exception | None = None
     try:
         relax_sitl_arming(mav, mavutil)
         wait_for_ekf_gps(mav, mavutil)
         arm_and_takeoff(mav, mavutil, args.altitude)
 
-        if effective_mode == 'guided-forward':
+        if effective_mode == 'loiter-forward':
+            result = run_loiter_forward_obstacle_phase(
+                mav=mav,
+                mavutil_mod=mavutil,
+                altitude_m=args.altitude,
+                avoid_margin_m=args.avoid_margin,
+                hold_s=args.hold,
+            )
+        elif effective_mode == 'guided-forward':
             result = run_guided_forward_obstacle_phase(
                 mav=mav,
                 mavutil_mod=mavutil,

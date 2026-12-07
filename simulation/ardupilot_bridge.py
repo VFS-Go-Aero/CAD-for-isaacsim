@@ -55,6 +55,7 @@ from zed_setup import (
     add_textured_obstacles,
     append_kit_args,
     attach_zed_streams,
+    mount_zed_bodies,
     resolve_zed_ext_folder,
 )
 
@@ -968,6 +969,12 @@ def main() -> None:
         terrain_prim.SetActive(False)
         print('[INFO] Hid /World/Terrain; the vehicle rests on the ground plane', flush=True)
 
+    # The ZED asset is a rigid body. It has to be jointed to the chassis
+    # before the timeline plays, or Fabric leaves the camera at the spawn
+    # pose while the airframe moves.
+    if args.zed:
+        mount_zed_bodies(stage, zed_ext_folder)
+
     from pxr import Usd
     owner_target = Sdf.Path('/World/PhysicsScene')
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
@@ -991,6 +998,9 @@ def main() -> None:
     # PhysX tensor view RigidPrim needs; without it every read/write asserts.
     from isaacsim.core.simulation_manager import SimulationManager
     SimulationManager.initialize_physics()
+    zed_body = None
+    if args.zed:
+        zed_body = RigidPrim('/World/zed1')
 
     # The collider overlay reads the USD transform. Fabric already follows
     # the simulated pose, so without this copy the green shapes stay on the
@@ -1520,6 +1530,16 @@ def main() -> None:
             pos_w, quat_w = chassis.get_world_poses()  # ENU world, quat (w, x, y, z)
             pos_w = pos_w.numpy()[0].astype(np.float64)
             quat_w = quat_w.numpy()[0].astype(np.float64)
+            if zed_body is not None and step % SENSOR_RATE == 0:
+                zpos, _zquat = zed_body.get_world_poses()
+                zpos = zpos.numpy()[0].astype(np.float64)
+                sep = float(np.linalg.norm(zpos - pos_w))
+                print(
+                    f'[ZED] sep={sep:.2f}m  '
+                    f'chassis=({pos_w[0]:+.2f},{pos_w[1]:+.2f},{pos_w[2]:+.2f})  '
+                    f'zed=({zpos[0]:+.2f},{zpos[1]:+.2f},{zpos[2]:+.2f})',
+                    flush=True,
+                )
             # Horizontal velocity is this step's pose change. Vertical velocity
             # stays the rigid-body vz, which tracks altitude.
             phys_vel, ang_vel_w = chassis.get_velocities()

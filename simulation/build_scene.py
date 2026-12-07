@@ -319,7 +319,7 @@ print('[BUILD] Added lidar_mount under chassis')
 # ============================================================
 # ZED X mounts — children of the chassis, same rule as the LiDAR.
 # A propeller parent would spin the camera with the prop.
-# One camera. Placeholder pose matches the ROS wrapper until a
+# One camera. It uses the vehicle launch's placeholder until a
 # calibration exists: 0.1524 m forward and 0.127 m down, mapped into
 # this mesh frame as (0, -0.127, -0.1524).
 # The ZED X asset looks along local +X. Mesh -Z is the nose.
@@ -328,7 +328,9 @@ print('[BUILD] Added lidar_mount under chassis')
 # RotateZ(90) then levels the body: the asset's camera +Y (image up)
 # becomes mesh +Y, which is world up after the vehicle RotateX(90),
 # and the stereo baseline lies horizontal. The camera prim is
-# referenced at runtime by zed_setup.py.
+# referenced at runtime by zed_setup.py. The streamed body is a separate
+# rigid body fixed-jointed to the chassis. Nested under this xform, the
+# asset stays at the spawn pose while Fabric is driving the viewport.
 # ============================================================
 zed_mount = UsdGeom.Xform.Define(stage, '/World/Vehicle/chassis/zed1_mount')
 zed_mount.AddTranslateOp().Set(Gf.Vec3d(0.0, -0.127, -0.1524))
