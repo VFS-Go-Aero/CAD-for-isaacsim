@@ -24,6 +24,7 @@ body in the world and holds it on the chassis with a fixed joint.
 from __future__ import annotations
 
 import os
+import time
 from typing import Sequence
 
 ZED_MOUNT_PATH = '/World/Vehicle/chassis/zed1_mount'
@@ -408,3 +409,40 @@ def add_textured_obstacles(
         )
     root.GetPrim()
     return paths
+
+
+def zed_ipc_paths(port: int) -> tuple[str, str]:
+    """Shared-memory files the Stereolabs streamer creates for ``port``."""
+    port = int(port)
+    return (
+        f'/dev/shm/sl_local_data_{port}',
+        f'/dev/shm/sl_local_video_{port}',
+    )
+
+
+def wait_for_zed_ipc(port: int, timeout_s: float = 180.0, tick=None) -> str:
+    """Wait until the IPC stream for ``port`` is published.
+
+    ``tick`` is called while waiting so the Isaac process can keep stepping.
+    The SDK receiver must not open the camera before these files exist. An
+    early open falls back to UDP and binds the receive port, and the Isaac
+    streamer then fails with PORT_UNAVAILABLE. The tutorial still prints
+    ``cameras=1`` after that failure, and no frames are published.
+    """
+    data_path, video_path = zed_ipc_paths(port)
+    deadline = time.time() + float(timeout_s)
+    print(f'[ZED] Waiting for IPC stream {data_path}', flush=True)
+    while time.time() < deadline:
+        if os.path.exists(data_path) and os.path.exists(video_path):
+            print(f'[ZED] IPC stream ready on port {int(port)}', flush=True)
+            return data_path
+        if tick is not None:
+            tick()
+        else:
+            time.sleep(0.25)
+    raise TimeoutError(
+        f'ZED IPC stream on port {int(port)} did not publish {data_path}. '
+        'Start the Isaac stream first and leave port 30000 free until '
+        'the shared-memory files exist. A receiver that opens early makes '
+        'the streamer fail with PORT_UNAVAILABLE.'
+    )

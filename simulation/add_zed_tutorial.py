@@ -26,9 +26,10 @@ from zed_setup import (
     append_kit_args,
     attach_zed_streams,
     resolve_zed_ext_folder,
+    wait_for_zed_ipc,
 )
 
-parser = argparse.ArgumentParser(description='Stream two simulated ZED X cameras from the vehicle')
+parser = argparse.ArgumentParser(description='Stream one simulated ZED X from the vehicle nose')
 parser.add_argument('--headless', action='store_true', help='Run without a viewport')
 parser.add_argument('--duration', type=float, default=60.0, help='Seconds to keep the stream open')
 parser.add_argument('--obstacles', action='store_true', help='Add checkerboard boards 3, 5, and 10 m ahead')
@@ -113,6 +114,15 @@ if args.ros2:
 
 timeline = omni.timeline.get_timeline_interface()
 timeline.play()
+# The streamer binds the port on the first playback ticks. cameras=1 only
+# means the body was attached. Frames are published after the IPC files exist.
+try:
+    wait_for_zed_ipc(ZED1_STREAM_PORT, timeout_s=180.0, tick=app.update)
+except TimeoutError as exc:
+    print(f'[TUTORIAL] {exc}', flush=True)
+    timeline.stop()
+    simulation_app.close()
+    raise SystemExit(1)
 print(
     f'[TUTORIAL] Streaming the nose camera on {ZED1_STREAM_PORT}. '
     f'Open it with simulation/zed_stream_check.py. Duration {args.duration:.0f}s.',

@@ -76,18 +76,34 @@ python simulation/add_zed_tutorial.py --headless --obstacles --ros2 --duration 1
 is not `~/zed-isaac-sim/exts` or a sibling `../zed-isaac-sim/exts`. The first
 RTX shader compile can take several minutes before the ports open.
 
-Terminal 2:
+Wait until terminal 1 prints `[ZED] IPC stream ready on port 30000` and
+`[TUTORIAL] Streaming the nose camera`. `[TUTORIAL] step=… cameras=1`
+only means the camera body was attached. It does not mean frames are
+leaving the machine. The stream is the shared-memory files
+`/dev/shm/sl_local_data_30000` and `/dev/shm/sl_local_video_30000`.
+
+Terminal 2, same machine, after that ready line:
 
 ```bash
 sg zed -c 'LC_ALL=C LD_LIBRARY_PATH=/usr/local/zed/lib:/usr/local/cuda/lib64 \
   python simulation/zed_stream_check.py --port 30000'
 ```
 
+Start the check only after the tutorial is streaming. `Camera.open`
+before the shared-memory files exist falls back to UDP and binds the
+receive port. The tutorial streamer then fails with `PORT_UNAVAILABLE`,
+keeps printing `cameras=1`, and the check reports `No SHM-boost topic
+found`, `Incorrect metadata size. Expecting: 2904 got -1`, and
+`open 127.0.0.1:30000 -> FAILURE`. The check waits for those files, up
+to `--open-timeout` seconds, before it opens the camera.
+
 The camera streams on port 30000. The check prints left and right shapes
 from the two eyes. SVGA is 960×600. The SDK log may say the UDP port is
 already used and switch ports. The frames still arrive on the IPC stream
 for the port you passed. The tutorial turns gravity off so the vehicle
-stays at its start pose.
+stays at its start pose. The receiver has to run on this machine, in the
+same shared-memory namespace. A container needs `--ipc host`. An SSH
+forward of port 30000 does not carry the shared-memory files.
 
 `--obstacles` adds 1.2 m checkerboard boards at world `(x, y, z)` meters:
 

@@ -57,6 +57,7 @@ from zed_setup import (
     attach_zed_streams,
     mount_zed_bodies,
     resolve_zed_ext_folder,
+    wait_for_zed_ipc,
 )
 
 try:
@@ -1202,6 +1203,7 @@ def main() -> None:
         attach_zed_streams(stage, zed_ext_folder)
         for _ in range(10):
             app.update()
+        wait_for_zed_ipc(ZED1_STREAM_PORT, timeout_s=180.0, tick=app.update)
         print(
             f'[INFO] ZED X streams on IPC {ZED1_STREAM_PORT}. '
             f'Open it with the ZED SDK. Wrapper frame: {ZED1_OPTICAL_FRAME_ID}',

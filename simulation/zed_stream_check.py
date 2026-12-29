@@ -121,7 +121,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='Grab one stereo pair from a ZED SDK stream')
     parser.add_argument('--ip', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=30000)
-    parser.add_argument('--open-timeout', type=float, default=90.0)
+    parser.add_argument('--open-timeout', type=float, default=600.0)
     parser.add_argument('--grab-timeout', type=float, default=30.0)
     parser.add_argument('--save', default=None, help='Write the left view to this PNG path')
     parser.add_argument(
@@ -135,6 +135,17 @@ def main() -> int:
 
     import numpy as np
     import pyzed.sl as sl
+
+    # Open only after the Isaac streamer has published shared memory.
+    # Camera.open before that falls back to UDP, binds the receive port,
+    # and the streamer then fails with PORT_UNAVAILABLE.
+    from zed_setup import wait_for_zed_ipc
+
+    try:
+        wait_for_zed_ipc(args.port, timeout_s=args.open_timeout)
+    except TimeoutError as exc:
+        print(f'[ZED] {exc}', flush=True)
+        return 1
 
     camera = sl.Camera()
     deadline = time.time() + args.open_timeout
